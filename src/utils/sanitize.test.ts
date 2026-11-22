@@ -18,6 +18,7 @@ import {
   validateAscIssuerId,
   validateXcodeScheme,
   validateVersionString,
+  redactSensitiveText,
 } from "./sanitize.js";
 import { MobileError } from "../errors.js";
 
@@ -1086,5 +1087,29 @@ describe("sanitizeErrorMessage JWT redaction", () => {
 
   it("leaves ordinary text untouched", () => {
     expect(sanitizeErrorMessage("plain error, nothing secret")).toBe("plain error, nothing secret");
+  });
+});
+
+describe("redactSensitiveText — redaction without the error-message cap", () => {
+  it("keeps a successful payload longer than the 4096-char error bound", () => {
+    const body = "frame ".repeat(2_000); // 12 000 chars, well past 4096
+    const out = redactSensitiveText(body);
+    expect(out).toBe(body);
+  });
+
+  it("still redacts credentials anywhere in a long payload", () => {
+    const body = `${"line of output\n".repeat(1_000)}deploy token=super-secret-value`;
+    const out = redactSensitiveText(body);
+    expect(out).not.toContain("super-secret-value");
+    expect(out).toContain("token=[REDACTED]");
+    expect(out.length).toBeGreaterThan(4096);
+  });
+
+  it("honours an explicit input bound so redaction work stays bounded", () => {
+    expect(redactSensitiveText("x".repeat(100), 10)).toBe("x".repeat(10));
+  });
+
+  it("keeps the error formatter bounded at 4096", () => {
+    expect(sanitizeErrorMessage("x".repeat(10_000))).toHaveLength(4096);
   });
 });

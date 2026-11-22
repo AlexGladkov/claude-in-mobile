@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release publishing now scopes classic npm credentials to dist-tag repair.
 
 ### Fixed
+- Successful MCP text responses are no longer truncated at 4096 characters by
+  the error-message sanitizer. A complete JSON result (for example a
+  `repl_snapshot` grid with filmstrip history) now arrives parseable and whole,
+  up to a 1 MB structured budget; above it the agent receives a structured
+  `RESPONSE_TOO_LARGE` error instead of a silently cut document (issue #75).
 - MCP stdio transport now accepts legacy `Content-Length` framing used by OMP while preserving newline-delimited JSON clients.
 - REPL startup now preserves standard Linux executable paths, reports a missing
   native companion clearly, and cleans up failed supervisor launches before retry.

@@ -480,11 +480,27 @@ export function sanitizeResourceUri(value: unknown, maxChars = 8_192): string | 
   return redacted.slice(0, maxChars);
 }
 
-export function sanitizeErrorMessage(value: unknown): string {
+/**
+ * Error messages and successful payloads need different bounds: an error
+ * message is a short human-facing sentence, while a successful tool result can
+ * be a structured document whose length the caller already negotiated (see
+ * MCP_MAX_STRUCTURED_RESPONSE_CHARS). Redaction is the shared part; the 4096
+ * cap belongs only to the error formatter, because slicing a JSON document at
+ * 4096 characters leaves it unparsable without saying so.
+ */
+export function redactSensitiveText(
+  value: unknown,
+  maxInputChars = 64 * 1024,
+): string {
   const message = value instanceof Error
     ? value.message
     : typeof value === "string"
       ? value
       : "Unknown error";
-  return redactCredentialText(message.slice(0, 64 * 1024)).slice(0, 4096);
+  return redactCredentialText(message.slice(0, maxInputChars));
+}
+
+/** Human-facing error formatter: redacts credentials and bounds the message. */
+export function sanitizeErrorMessage(value: unknown): string {
+  return redactSensitiveText(value).slice(0, 4096);
 }

@@ -15,7 +15,7 @@ import {
 import { detectClient } from "../client-adapter.js";
 import { MobileError, isRetryable, getRecoveryHints } from "../errors.js";
 import { detectAntiPattern } from "../utils/anti-patterns.js";
-import { sanitizeErrorMessage, sanitizeResourceUri } from "../utils/sanitize.js";
+import { sanitizeErrorMessage, sanitizeResourceUri, redactSensitiveText } from "../utils/sanitize.js";
 
 export interface McpServerDeps {
   name: string;
@@ -41,6 +41,14 @@ export const MCP_MAX_RESPONSE_CONTENT_ITEMS = 20;
 export const MCP_MAX_RESPONSE_DATA_CHARS = 1_000_000;
 export const MCP_MAX_RESPONSE_CONTENT_ITEM_CHARS = MCP_MAX_RESPONSE_DATA_CHARS + 4_096;
 export const MCP_MAX_RESPONSE_SERIALIZED_CHARS = 8 * 1024 * 1024;
+/**
+ * A successful JSON document is data, not prose: it must arrive parseable and
+ * complete, so it gets a budget large enough for documented tool output (a
+ * 160x48 REPL grid with ten filmstrip frames is ~80k chars) instead of the
+ * prose limit. Above this size the response is replaced by a structured
+ * size-limit error — never by a silently cut document.
+ */
+export const MCP_MAX_STRUCTURED_RESPONSE_CHARS = 1_000_000;
 
 type McpContentBlock = {
   type: string;
@@ -74,6 +82,49 @@ function projectTextString(value: unknown, maxChars: number): string | undefined
   return sanitizeErrorMessage(value).slice(0, maxChars);
 }
 
+/** The document unchanged when `text` is one complete JSON object or array. */
+function jsonDocumentText(text: string): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
+  try {
+    JSON.parse(trimmed);
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Structured replacement for a successful JSON response that exceeds the data budget. */
+export function structuredSizeLimitError(actualChars?: number): string {
+  const error: Record<string, unknown> = {
+    code: "RESPONSE_TOO_LARGE",
+    message:
+      `The successful response exceeds the ` +
+      `${MCP_MAX_STRUCTURED_RESPONSE_CHARS}-character limit for JSON results.`,
+    limit_chars: MCP_MAX_STRUCTURED_RESPONSE_CHARS,
+    hint: "Request less data (fewer frames or items, a narrower range, a smaller grid) and retry.",
+  };
+  if (actualChars !== undefined && actualChars > 0) error.at_least_chars = actualChars;
+  return JSON.stringify({ error });
+}
+
+/** True when `text` is the size-limit envelope produced by structuredSizeLimitError. */
+export function isStructuredSizeLimitPayload(text: string): boolean {
+  const document = jsonDocumentText(text);
+  if (document === undefined) return false;
+  try {
+    const parsed = JSON.parse(document) as { error?: { code?: unknown } };
+    return parsed.error?.code === "RESPONSE_TOO_LARGE";
+  } catch {
+    return false;
+  }
+}
+
+/** Room left for a JSON document of `length` chars inside the structured budget. */
+function fitsStructuredBudget(usedChars: number, length: number): boolean {
+  return usedChars + length <= MCP_MAX_STRUCTURED_RESPONSE_CHARS;
+}
+
 function truncateAggregateText(value: string, available: number): string {
   if (available <= 0) return "";
   if (value.length <= available) return value;
@@ -98,13 +149,16 @@ type FallbackProjection =
 
 type FallbackProjectionState = {
   nodes: number;
+  chars: number;
+  tooLarge: boolean;
   ancestors: WeakSet<object>;
 };
 
 const MCP_MAX_FALLBACK_DEPTH = 6;
-const MCP_MAX_FALLBACK_NODES = 256;
-const MCP_MAX_FALLBACK_ENTRIES = 32;
-const MCP_MAX_FALLBACK_STRING_CHARS = 4_096;
+const MCP_MAX_FALLBACK_NODES = 4_096;
+// FILMSTRIP_CAP is 50 frames; the projection must not drop a documented
+// filmstrip just because it is wider than a typical result object.
+const MCP_MAX_FALLBACK_ENTRIES = 64;
 const MCP_MAX_FALLBACK_KEY_CHARS = 128;
 const MCP_SENSITIVE_FALLBACK_KEY_RE =
   /(?:password|passwd|secret|token|api[_-]?key|client[_-]?secret|authorization|credential|private[_-]?key|(?:^|[_-])(?:pin|otp)(?:$|[_-]|code|value|number)|one[_-]?time[_-]?code|verification[_-]?code|security[_-]?code|cvv|cvc|credit[_-]?card[_-]?(?:number|code)|card[_-]?number|^key$)/iu;
@@ -122,12 +176,19 @@ function projectMcpFallbackValue(
     return { supported: true, value };
   }
   if (typeof value === "string") {
-    return {
-      supported: true,
-      value: truncateAggregateText(value, MCP_MAX_FALLBACK_STRING_CHARS),
-    };
+    // No per-string cut: a structured value either arrives whole or the whole
+    // document is reported as too large. Cutting one field silently turns a
+    // successful snapshot into unusable data (issue #75).
+    const remaining = MCP_MAX_STRUCTURED_RESPONSE_CHARS - state.chars;
+    if (value.length > remaining) {
+      state.tooLarge = true;
+      return { supported: false };
+    }
+    state.chars += value.length;
+    return { supported: true, value };
   }
   if (typeof value === "number") {
+    state.chars += 8;
     return { supported: true, value: Number.isFinite(value) ? value : null };
   }
   if (typeof value !== "object") return { supported: false };
@@ -150,6 +211,7 @@ function projectMcpFallbackValue(
           continue;
         }
         const child = projectMcpFallbackValue(descriptor.value, depth + 1, state);
+        if (state.tooLarge) return { supported: false };
         projected.push(child.supported ? child.value : null);
       }
       return { supported: true, value: projected };
@@ -174,6 +236,7 @@ function projectMcpFallbackValue(
       const descriptor = Object.getOwnPropertyDescriptor(value, key);
       if (!descriptor || !("value" in descriptor)) continue;
       const child = projectMcpFallbackValue(descriptor.value, depth + 1, state);
+      if (state.tooLarge) return { supported: false };
       if (child.supported) projected[safeKey] = child.value;
     }
     return { supported: true, value: projected };
@@ -185,11 +248,19 @@ function projectMcpFallbackValue(
 }
 
 function summarizeMcpFallbackResult(value: unknown): string | undefined {
-  const projection = projectMcpFallbackValue(value, 0, {
+  const state: FallbackProjectionState = {
     nodes: 0,
+    chars: 0,
+    tooLarge: false,
     ancestors: new WeakSet<object>(),
-  });
-  if (!projection.supported) return "[structured result omitted]";
+  };
+  const projection = projectMcpFallbackValue(value, 0, state);
+  if (!projection.supported) {
+    // Report the budget breach as a parseable document instead of dropping the
+    // result or handing back a cut one.
+    if (state.tooLarge) return structuredSizeLimitError(state.chars);
+    return "[structured result omitted]";
+  }
   try {
     const serialized = JSON.stringify(projection.value);
     return serialized === undefined ? undefined : serialized;
@@ -211,9 +282,11 @@ function boundContentBlock(
   if (!type) return undefined;
 
   if (type === "text") {
+    // Callers pass an already budgeted `overrides.text`; the fallback slice
+    // only bounds blocks that bypass the aggregate budget.
     const text = (overrides.text ?? (
       typeof raw.text === "string" ? sanitizeErrorMessage(raw.text) : ""
-    )).slice(0, MCP_MAX_RESPONSE_TEXT_CHARS);
+    )).slice(0, MCP_MAX_STRUCTURED_RESPONSE_CHARS);
     return { type, text };
   }
 
@@ -279,11 +352,21 @@ export function sanitizeMcpContent(
   blocks: readonly unknown[],
   moduleNotice = "",
 ): McpContentBlock[] {
+  return sanitizeMcpContentResult(blocks, moduleNotice).content;
+}
+
+/** `sanitizeMcpContent` plus whether a payload was replaced by a size-limit error. */
+export function sanitizeMcpContentResult(
+  blocks: readonly unknown[],
+  moduleNotice = "",
+): { content: McpContentBlock[]; sizeLimited: boolean } {
   const content: McpContentBlock[] = [];
   const safeNotice = moduleNotice ? sanitizeErrorMessage(moduleNotice) : "";
   let textChars = 0;
+  let structuredChars = 0;
   let serializedChars = 2; // JSON array brackets
   let sawTextBlock = false;
+  let sizeLimited = false;
 
   const appendBlock = (block: McpContentBlock): boolean => {
     const blockChars = serializedLength(block);
@@ -300,6 +383,12 @@ export function sanitizeMcpContent(
     return true;
   };
 
+  /** Append the auto-enable notice as its own block, so a JSON payload stays parseable. */
+  const appendNotice = (): void => {
+    if (!safeNotice) return;
+    if (appendBlock({ type: "text", text: safeNotice })) textChars += safeNotice.length;
+  };
+
   for (let index = 0; index < blocks.length && index < MCP_MAX_RESPONSE_CONTENT_ITEMS; index++) {
     const candidate = blocks[index];
     const block = asContentBlock(candidate);
@@ -308,9 +397,28 @@ export function sanitizeMcpContent(
     if (block.type === "text") {
       const rawText = typeof block.text === "string" ? block.text : "";
       const prefix = !sawTextBlock ? safeNotice : "";
+      const document = jsonDocumentText(rawText);
       sawTextBlock = true;
+
+      // A complete JSON document is data: it keeps its own budget, arrives
+      // parseable, and never has the notice glued into it.
+      if (document !== undefined) {
+        if (prefix) appendNotice();
+        const fits = fitsStructuredBudget(structuredChars, document.length);
+        const text = fits
+          ? redactSensitiveText(document, MCP_MAX_STRUCTURED_RESPONSE_CHARS)
+          : structuredSizeLimitError(document.length);
+        if (!fits) sizeLimited = true;
+        const bounded = boundContentBlock(block, { text });
+        if (bounded && appendBlock(bounded)) {
+          if (fits) structuredChars += text.length;
+          else textChars += text.length;
+        }
+        continue;
+      }
+
       const text = truncateAggregateText(
-        prefix + sanitizeErrorMessage(rawText),
+        prefix + redactSensitiveText(rawText),
         MCP_MAX_RESPONSE_TEXT_CHARS - textChars,
       );
       if (text.length === 0 && textChars >= MCP_MAX_RESPONSE_TEXT_CHARS) continue;
@@ -327,7 +435,7 @@ export function sanitizeMcpContent(
       const rawResourceText = (rawResource as Record<string, unknown>).text;
       if (typeof rawResourceText === "string") {
         const text = truncateAggregateText(
-          sanitizeErrorMessage(rawResourceText),
+          redactSensitiveText(rawResourceText),
           MCP_MAX_RESPONSE_TEXT_CHARS - textChars,
         );
         overrides.resourceText = text;
@@ -359,7 +467,7 @@ export function sanitizeMcpContent(
     }
   }
 
-  return content.slice(0, MCP_MAX_RESPONSE_CONTENT_ITEMS);
+  return { content: content.slice(0, MCP_MAX_RESPONSE_CONTENT_ITEMS), sizeLimited };
 }
 
 /**
@@ -435,10 +543,10 @@ export function createMcpServer(deps: McpServerDeps): McpServerHandle {
       // Every text block shares one aggregate budget, while media and unrelated
       // MCP content are retained only within deterministic item/data bounds.
       if (resultRecord && Array.isArray(resultRecord.content)) {
-        const content = sanitizeMcpContent(resultRecord.content, moduleNotice);
+        const { content, sizeLimited } = sanitizeMcpContentResult(resultRecord.content, moduleNotice);
         return {
           content,
-          ...(handlerIsError ? { isError: true } : {}),
+          ...(handlerIsError || sizeLimited ? { isError: true } : {}),
         };
       }
 
@@ -459,34 +567,62 @@ export function createMcpServer(deps: McpServerDeps): McpServerHandle {
           });
         }
         const rawText = typeof resultRecord.text === "string" ? resultRecord.text : "";
-        const combinedText = moduleNotice + rawText;
-        if (combinedText) contentBlocks.push({ type: "text", text: combinedText });
+        if (moduleNotice) contentBlocks.push({ type: "text", text: moduleNotice });
+        if (rawText) contentBlocks.push({ type: "text", text: rawText });
+        const { content, sizeLimited } = sanitizeMcpContentResult(contentBlocks);
         return {
-          content: sanitizeMcpContent(contentBlocks),
-          ...(handlerIsError ? { isError: true } : {}),
+          content,
+          ...(handlerIsError || sizeLimited ? { isError: true } : {}),
         };
       }
 
       const fallbackText = resultRecord && typeof resultRecord.text === "string"
         ? resultRecord.text
         : summarizeMcpFallbackResult(result);
-      let text = sanitizeErrorMessage(fallbackText);
 
-      // Global safety net: truncate oversized text responses.
+      // Anti-pattern detection (only at top level, not on errors; skipped in turbo — flow manages feedback)
+      const hint = turboEnabled ? null : detectAntiPattern();
+      const hintBlock = hint ? `[HINT: ${hint}]` : "";
+
+      // A successful JSON result is data, not prose: deliver the whole document
+      // within the structured budget, or a parseable size-limit error above it.
+      // Nothing is ever appended into the document's own text block.
+      const document = typeof fallbackText === "string"
+        ? jsonDocumentText(fallbackText)
+        : undefined;
+      if (document !== undefined) {
+        const generated = isStructuredSizeLimitPayload(document);
+        const oversized = !generated && document.length > MCP_MAX_STRUCTURED_RESPONSE_CHARS;
+        // Never re-redact our own envelope: the redaction rules rewrite
+        // `"code": "..."`, which would erase the marker the caller needs.
+        const text = generated
+          ? document
+          : oversized
+            ? structuredSizeLimitError(document.length)
+            : redactSensitiveText(document, MCP_MAX_STRUCTURED_RESPONSE_CHARS);
+        const content: McpContentBlock[] = [];
+        if (moduleNotice) content.push({ type: "text", text: sanitizeErrorMessage(moduleNotice) });
+        content.push({ type: "text", text });
+        if (hintBlock) content.push({ type: "text", text: hintBlock });
+        return {
+          content,
+          ...(handlerIsError || generated || oversized ? { isError: true } : {}),
+        };
+      }
+
+      let text = redactSensitiveText(fallbackText);
+
+      // Global safety net: truncate oversized prose responses.
       if (text.length > MCP_MAX_RESPONSE_TEXT_CHARS) {
         const remaining = text.length - MCP_MAX_RESPONSE_TEXT_CHARS;
         text = text.slice(0, MCP_MAX_RESPONSE_TEXT_CHARS) + `\n\n[truncated, ${remaining} chars remaining]`;
       }
 
-      // Anti-pattern detection (only at top level, not on errors; skipped in turbo — flow manages feedback)
-      const hint = turboEnabled ? null : detectAntiPattern();
-      const hintBlock = hint ? `\n[HINT: ${hint}]` : "";
-
       return {
         content: [
           {
             type: "text",
-            text: sanitizeErrorMessage(moduleNotice + text + hintBlock),
+            text: redactSensitiveText(moduleNotice + text + hintBlock),
           },
         ],
         ...(handlerIsError ? { isError: true } : {}),
