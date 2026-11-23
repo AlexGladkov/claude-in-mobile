@@ -310,8 +310,12 @@ fn dispatch(sup: &Supervisor, method: &str, params: &Value) -> Result<Value> {
         "list" => Ok(serde_json::to_value(sup.list())?),
         "kill" => {
             let id = required_session_id(params)?;
-            sup.kill(id)?;
-            Ok(json!({"ok": true}))
+            let cast_file = sup.kill(id)?;
+            let mut response = json!({"ok": true});
+            if let Some(path) = cast_file {
+                response["castFile"] = json!(path);
+            }
+            Ok(response)
         }
         "resize" => {
             let id = required_session_id(params)?;

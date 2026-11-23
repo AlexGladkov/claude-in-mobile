@@ -58,6 +58,15 @@ export interface SessionSnapshot {
    * individually redacted. Empty array when no frames captured yet (S11).
    */
   frames?: FilmstripFrame[];
+  /**
+   * Present when the response budget could not hold every requested frame.
+   * The oldest frames were dropped and this says how many, so a bounded
+   * snapshot is still explicit rather than silently short.
+   *
+   * Produced by the TypeScript plugin after redaction; the Rust supervisor
+   * never sends this field.
+   */
+  framesOmitted?: number;
 }
 
 export type SnapshotMode = "grid" | "raw" | "both";
@@ -110,16 +119,21 @@ export interface SendArgs {
 
 export interface KeyArgs {
   id: string;
-  key:
-    | "enter"
-    | "ctrl-c"
-    | "ctrl-d"
-    | "ctrl-z"
-    | "tab"
-    | "up"
-    | "down"
-    | "left"
-    | "right";
+  /**
+   * A named key (`enter`, `ctrl-c`, `up`, …) or a single printable character
+   * (`a`, `?`, `ж`) sent as a literal keystroke without submitting a line.
+   */
+  key: string;
+}
+
+/** Result of `repl_kill`; `castFile` is present when the session was recording. */
+export interface KillResult {
+  ok: true;
+  /**
+   * Path of the asciicast recording. The recording outlives the session, so it
+   * stays readable after `repl_kill`.
+   */
+  castFile?: string;
 }
 
 export interface ExpectArgs {

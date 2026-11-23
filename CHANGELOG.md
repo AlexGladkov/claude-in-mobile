@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Published a Linux x86_64 GNU native CLI archive with a SHA256 sidecar.
 - Added the URL plugin capability and schema-backed parameters for generic
   meta-tools.
+- `repl_key` accepts one printable character as a literal keystroke, so a TUI
+  shortcut (`a` → Actions) no longer has to be sent as submitted prose.
+- `repl_snapshot` bounds its filmstrip to 256 KB, keeps the newest frames, and
+  reports `framesOmitted` when older ones do not fit.
 
 ### Security
 - Added contributor/security policies, Dependabot, CodeQL, OpenSSF Scorecard,
@@ -30,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `repl_snapshot` grid with filmstrip history) now arrives parseable and whole,
   up to a 1 MB structured budget; above it the agent receives a structured
   `RESPONSE_TOO_LARGE` error instead of a silently cut document (issue #75).
+- REPL recordings now outlive the session: `repl_kill` keeps the asciicast and
+  returns its path as `castFile`, while a launch that never registered still
+  cleans its recording up.
 - MCP stdio transport now accepts legacy `Content-Length` framing used by OMP while preserving newline-delimited JSON clients.
 - REPL startup now preserves standard Linux executable paths, reports a missing
   native companion clearly, and cleans up failed supervisor launches before retry.

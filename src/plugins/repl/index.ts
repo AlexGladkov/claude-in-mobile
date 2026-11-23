@@ -25,6 +25,7 @@ import type {
   ExpectOutcome,
   KeyArgs,
   KillArgs,
+  KillResult,
   ResizeArgs,
   SendArgs,
   SessionInfo,
@@ -49,6 +50,14 @@ const REPL_LIMITS = {
   recordPath: 4 * 1024,
   spawnBytes: 64 * 1024,
 } as const;
+
+/**
+ * Upper bound for one serialized snapshot. It matches the Rust raw-buffer cap
+ * (256 KB), so a snapshot never dwarfs the terminal state it reports, and it
+ * stays far below the MCP structured-response budget. Frames that do not fit
+ * are dropped oldest-first and counted in `framesOmitted`.
+ */
+const SNAPSHOT_MAX_SERIALIZED_CHARS = 262_144;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SESSION_ID_SCHEMA = {
   type: "string",
@@ -57,6 +66,26 @@ const SESSION_ID_SCHEMA = {
   pattern: SESSION_ID_PATTERN.source,
 } as const;
 const ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+/**
+ * Named keys the supervisor knows (mirrors `key_bytes` in
+ * cli/src/plugins/repl/supervisor.rs). Anything else must be one printable
+ * character, sent as a literal keystroke.
+ */
+const NAMED_KEYS: ReadonlySet<string> = new Set([
+  "enter", "tab", "shift-tab", "space", "backspace", "esc", "escape",
+  "delete", "home", "end", "pageup", "pagedown",
+  "up", "down", "left", "right",
+  "ctrl-a", "ctrl-c", "ctrl-d", "ctrl-e", "ctrl-k", "ctrl-l",
+  "ctrl-n", "ctrl-o", "ctrl-p", "ctrl-r", "ctrl-u", "ctrl-w", "ctrl-z",
+]);
+
+/** One printable character — a UI keystroke, not submitted prose. */
+function isLiteralKey(key: string): boolean {
+  const chars = Array.from(key);
+  if (chars.length !== 1) return false;
+  return !/[\u0000-\u001f\u007f-\u009f]/u.test(key);
+}
 
 function validateByteLength(name: string, value: unknown, maxBytes: number): number {
   if (typeof value !== "string") throw new TypeError(`${name} must be a string`);
@@ -211,6 +240,12 @@ export class ReplPlugin implements SourcePlugin {
   async key(args: KeyArgs): Promise<{ ok: true }> {
     validateSessionId(args.id);
     validateByteLength("key", args.key, REPL_LIMITS.key);
+    if (!NAMED_KEYS.has(args.key) && !isLiteralKey(args.key)) {
+      throw new Error(
+        `unknown key: ${args.key}. Pass a named key (${[...NAMED_KEYS].join(", ")}) ` +
+          "or a single printable character.",
+      );
+    }
     return this.bridge.call("key", args);
   }
 
@@ -233,8 +268,9 @@ export class ReplPlugin implements SourcePlugin {
   async snapshot(args: SnapshotArgs): Promise<SessionSnapshot> {
     validateSessionId(args.id);
     const snap = await this.bridge.call<SessionSnapshot>("snapshot", args);
-    if (!this.redact) return snap;
-    return applyRedactionToSnapshot(snap);
+    // Bounding is independent of redaction: a snapshot is always explicit
+    // about frames it could not fit.
+    return boundSnapshotFrames(this.redact ? applyRedactionToSnapshot(snap) : snap);
   }
 
   async list(): Promise<SessionInfo[]> {
@@ -246,9 +282,10 @@ export class ReplPlugin implements SourcePlugin {
       : sessions;
   }
 
-  async kill(args: KillArgs): Promise<{ ok: true }> {
+  async kill(args: KillArgs): Promise<KillResult> {
     validateSessionId(args.id);
-    return this.bridge.call("kill", args);
+    // The Rust supervisor keeps the recording and names it in the response.
+    return this.bridge.call<KillResult>("kill", args);
   }
 
   async resize(args: ResizeArgs): Promise<{ ok: true }> {
@@ -269,7 +306,9 @@ export class ReplPlugin implements SourcePlugin {
           "the env param, or set shell:true to run cmd through /bin/sh -c. " +
           "Relative executable paths with directory components resolve from cwd. " +
           "Set record:true to tee redacted PTY output to an asciicast v2 file " +
-          "(returned as castFile); pass a path string in record to override the default temp location.",
+          "(returned as castFile); pass a path string in record to override the default " +
+          "temp location. The recording outlives the session: repl_kill returns its path " +
+          "and does not delete it.",
         inputSchema: {
           type: "object",
           required: ["id", "cmd"],
@@ -338,11 +377,14 @@ export class ReplPlugin implements SourcePlugin {
       {
         name: "repl_key",
         description:
-          "Send a named key to a session. Editing/navigation for driving TUIs. " +
-          "Supported: enter, tab, shift-tab, space, backspace, esc (alias escape), " +
-          "delete, home, end, pageup, pagedown, up, down, left, right, " +
+          "Send a named key or one printable character to a session. " +
+          "Named keys cover editing/navigation: enter, tab, shift-tab, space, backspace, " +
+          "esc (alias escape), delete, home, end, pageup, pagedown, up, down, left, right, " +
           "ctrl-a, ctrl-c, ctrl-d, ctrl-e, ctrl-k, ctrl-l, ctrl-n, ctrl-o, ctrl-p, " +
-          "ctrl-r, ctrl-u, ctrl-w, ctrl-z. For plain characters use repl_send.",
+          "ctrl-r, ctrl-u, ctrl-w, ctrl-z. " +
+          "A single printable character (for example 'a' for a TUI shortcut) is sent " +
+          "as a literal keystroke without submitting a line; use repl_send when you " +
+          "mean to type text.",
         inputSchema: {
           type: "object",
           required: ["id", "key"],
@@ -351,13 +393,8 @@ export class ReplPlugin implements SourcePlugin {
             key: {
               type: "string",
               maxLength: REPL_LIMITS.key,
-              enum: [
-                "enter", "tab", "shift-tab", "space", "backspace", "esc", "escape",
-                "delete", "home", "end", "pageup", "pagedown",
-                "up", "down", "left", "right",
-                "ctrl-a", "ctrl-c", "ctrl-d", "ctrl-e", "ctrl-k", "ctrl-l",
-                "ctrl-n", "ctrl-o", "ctrl-p", "ctrl-r", "ctrl-u", "ctrl-w", "ctrl-z",
-              ],
+              description:
+                "Named key (enter, ctrl-c, up, …) or exactly one printable character.",
             },
           },
         },
@@ -399,7 +436,8 @@ export class ReplPlugin implements SourcePlugin {
           "where practical; credential matches span those controls. 'both' " +
           "returns grid and raw. history:true|N returns the last N filmstrip " +
           "frames (default 10) as frames:[{ts,grid}]; empty array when none " +
-          "captured yet.",
+          "captured yet. The response is size-bounded: when every requested frame " +
+          "would not fit, the oldest are dropped and framesOmitted reports how many.",
         inputSchema: {
           type: "object",
           required: ["id"],
@@ -436,7 +474,9 @@ export class ReplPlugin implements SourcePlugin {
       },
       {
         name: "repl_kill",
-        description: "Terminate a REPL session (SIGTERM, then SIGKILL).",
+        description:
+          "Terminate a REPL session (SIGTERM, then SIGKILL). A recording started with " +
+          "repl_spawn(record:true) is kept: the response names it as castFile.",
         inputSchema: {
           type: "object",
           required: ["id"],
@@ -503,6 +543,29 @@ function applyRedactionToSnapshot(snap: SessionSnapshot): SessionSnapshot {
     }));
   }
   return result;
+}
+
+/**
+ * Keep the newest filmstrip frames that fit the snapshot budget and report how
+ * many were dropped. Oldest-first: the most recent state is the evidence a
+ * caller needs, and truncation is explicit rather than silent.
+ */
+function boundSnapshotFrames(snapshot: SessionSnapshot): SessionSnapshot {
+  const frames = snapshot.frames;
+  if (!frames || frames.length === 0) return snapshot;
+
+  let budget = SNAPSHOT_MAX_SERIALIZED_CHARS
+    - JSON.stringify({ ...snapshot, frames: [] }).length;
+  const kept: typeof frames = [];
+  for (let index = frames.length - 1; index >= 0; index--) {
+    const frame = frames[index]!;
+    const frameChars = JSON.stringify(frame).length + 1;
+    if (frameChars > budget) break;
+    budget -= frameChars;
+    kept.unshift(frame);
+  }
+  if (kept.length === frames.length) return snapshot;
+  return { ...snapshot, frames: kept, framesOmitted: frames.length - kept.length };
 }
 
 export function createReplPlugin(opts: ReplPluginOptions = {}): SourcePlugin {

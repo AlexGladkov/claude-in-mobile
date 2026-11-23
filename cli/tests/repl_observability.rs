@@ -99,26 +99,21 @@ fn cast_file_does_not_contain_live_secret() {
     // Give the reader thread time to flush and close.
     sleep(Duration::from_millis(200));
 
-    // cast file should have been removed by kill (best-effort).
-    // If it was removed, this proves cleanup works — also read before kill
-    // by re-spawning won't work; instead read during session lifetime.
-    // The file is removed on kill — so we check the CONTENT was never stored
-    // by reading a file written BEFORE kill or checking it's gone.
-    // Per spec: best-effort remove on kill. Either file is gone OR contains
-    // [REDACTED] and not the live secret.
-    if cast_path.exists() {
-        let bytes = fs::read(&cast_path).expect("read cast file");
-        let content = String::from_utf8_lossy(&bytes);
-        assert!(
-            content.contains("[REDACTED]"),
-            "cast file must contain [REDACTED], got: {content:.200}"
-        );
-        assert!(
-            !content.contains(secret),
-            "cast file must NOT contain live secret, got: {content:.200}"
-        );
-    }
-    // If the file was removed by kill, that also satisfies the spec (best-effort remove).
+    // A recording is evidence: repl_kill must not delete it.
+    assert!(
+        cast_path.exists(),
+        "repl_kill removed the recording it promised to keep"
+    );
+    let bytes = fs::read(&cast_path).expect("read cast file");
+    let content = String::from_utf8_lossy(&bytes);
+    assert!(
+        content.contains("[REDACTED]"),
+        "cast file must contain [REDACTED], got: {content:.200}"
+    );
+    assert!(
+        !content.contains(secret),
+        "cast file must NOT contain live secret, got: {content:.200}"
+    );
 }
 
 // Variant: read the cast file after kill (reader flushes on EOF).
@@ -158,13 +153,11 @@ fn cast_file_bytes_redacted_before_kill() {
     // Give reader thread time to flush and close.
     sleep(Duration::from_millis(400));
 
-    // After kill, the best-effort remove_file runs. If file is removed — fine.
-    // If still present, check content integrity.
-    if !cast_path.exists() {
-        // File was removed by kill — that's also valid per spec (best-effort remove).
-        // Restore by checking we got a cast file path in spawn result (test was set up).
-        return;
-    }
+    // After kill the recording stays: a cast file is evidence, not scratch.
+    assert!(
+        cast_path.exists(),
+        "repl_kill removed the recording it promised to keep"
+    );
 
     // Read the cast bytes.
     let bytes = fs::read(&cast_path).expect("read cast file after kill");
@@ -593,8 +586,9 @@ fn spawn_without_record_has_no_cast_file() {
 #[test]
 fn failed_recording_spawn_cleans_cast_file_and_allows_same_id_retry() {
     let temp = tempfile::tempdir().unwrap();
-    let cwd = temp.path().to_str().unwrap().to_string();
-    let cast_path = temp.path().join("record-retry.cast");
+    let root = temp.path().canonicalize().unwrap();
+    let cwd = root.to_str().unwrap().to_string();
+    let cast_path = root.join("record-retry.cast");
     let env = vec![("PATH".into(), "/usr/bin:/bin".into())];
     let sup = make_supervisor();
 
@@ -631,5 +625,9 @@ fn failed_recording_spawn_cleans_cast_file_and_allows_same_id_retry() {
     );
     assert!(cast_path.exists());
     sup.kill("record_retry").expect("kill retry session");
-    assert!(!cast_path.exists());
+    // A registered session keeps its recording after repl_kill.
+    assert!(
+        cast_path.exists(),
+        "repl_kill removed the recording it promised to keep"
+    );
 }

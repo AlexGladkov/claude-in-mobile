@@ -1406,7 +1406,6 @@ impl CastFileCleanup {
         Self { path, armed: true }
     }
 
-    #[cfg(test)]
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -2015,6 +2014,25 @@ impl PtySession {
             cleanup.remove_now();
         }
         Ok(())
+    }
+
+    /// Keep the asciicast recording after the session ends.
+    ///
+    /// A recording is evidence: the agent spawns with `record: true` so it can
+    /// inspect the run afterwards, and `repl_kill` must not delete what it
+    /// promised. Cleanup stays armed for launches that never registered, so a
+    /// failed spawn still leaves no file behind.
+    pub fn keep_recording(&mut self) {
+        if let Some(cleanup) = &mut self.cast_cleanup {
+            cleanup.disarm();
+        }
+    }
+
+    /// Path of the asciicast recording, when recording is active.
+    pub fn cast_file_path(&self) -> Option<String> {
+        self.cast_cleanup
+            .as_ref()
+            .map(|cleanup| cleanup.path.to_string_lossy().into_owned())
     }
 
     fn terminate(&mut self) {

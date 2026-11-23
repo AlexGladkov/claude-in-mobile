@@ -234,6 +234,106 @@ describe("ReplPlugin.spawn record (R6)", () => {
     expect(bridge.calls[0].params).toMatchObject({ record: "/tmp/r3.cast" });
   });
 });
+// ---------------------------------------------------------------------------
+// key: named keys and literal characters (#75)
+// ---------------------------------------------------------------------------
+
+describe("ReplPlugin.key literal characters (#75)", () => {
+  it("forwards one printable character as a keystroke, not submitted prose", async () => {
+    const bridge = new CapturingBridge();
+    bridge.result = { ok: true };
+    const plugin = new ReplPlugin({ bridge });
+
+    await plugin.key({ id: "s", key: "a" });
+
+    expect(bridge.calls[0]).toMatchObject({ method: "key", params: { id: "s", key: "a" } });
+  });
+
+  it("still forwards named keys", async () => {
+    const bridge = new CapturingBridge();
+    bridge.result = { ok: true };
+    const plugin = new ReplPlugin({ bridge });
+
+    await plugin.key({ id: "s", key: "ctrl-c" });
+
+    expect(bridge.calls[0].params).toMatchObject({ key: "ctrl-c" });
+  });
+
+  it("rejects multi-character non-named keys before the bridge", async () => {
+    const bridge = new CapturingBridge();
+    const plugin = new ReplPlugin({ bridge });
+
+    await expect(plugin.key({ id: "s", key: "ab" })).rejects.toThrow("unknown key");
+    await expect(plugin.key({ id: "s", key: "\n" })).rejects.toThrow("unknown key");
+    expect(bridge.calls).toHaveLength(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// kill: the recording is evidence and survives (#75)
+// ---------------------------------------------------------------------------
+
+describe("ReplPlugin.kill recording (#75)", () => {
+  it("returns the cast file the supervisor kept after teardown", async () => {
+    const bridge = new CapturingBridge();
+    bridge.result = { ok: true, castFile: "/tmp/evidence.cast" };
+    const plugin = new ReplPlugin({ bridge });
+
+    const result = await plugin.kill({ id: "s" });
+
+    expect(result).toEqual({ ok: true, castFile: "/tmp/evidence.cast" });
+    expect(bridge.calls[0].method).toBe("kill");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// snapshot: bounded frames are explicit (#75)
+// ---------------------------------------------------------------------------
+
+describe("ReplPlugin.snapshot frame budget (#75)", () => {
+  const legacySnap: SessionSnapshot = {
+    id: "s",
+    status: "ready",
+    screen: "$ hello",
+    exitCode: null,
+    cols: 160,
+    rows: 48,
+  };
+
+  it("keeps the newest frames that fit and reports the dropped ones", async () => {
+    const bridge = new CapturingBridge();
+    const grid = "g".repeat(50_000);
+    const frames = Array.from({ length: 20 }, (_, index) => ({ ts: index, grid }));
+    bridge.result = { ...legacySnap, frames };
+    const plugin = new ReplPlugin({ bridge });
+
+    const snap = await plugin.snapshot({ id: "s", history: 20 });
+
+    expect(snap.frames!.length).toBeGreaterThan(0);
+    expect(snap.frames!.length).toBeLessThan(frames.length);
+    expect(snap.framesOmitted).toBe(frames.length - snap.frames!.length);
+    expect(snap.frames!.at(-1)!.ts).toBe(frames.length - 1);
+    expect(JSON.stringify(snap).length).toBeLessThanOrEqual(262_144);
+  });
+
+  it("leaves a snapshot that fits untouched", async () => {
+    const bridge = new CapturingBridge();
+    bridge.result = {
+      ...legacySnap,
+      frames: [
+        { ts: 1, grid: "$ one" },
+        { ts: 2, grid: "$ two" },
+      ],
+    };
+    const plugin = new ReplPlugin({ bridge });
+
+    const snap = await plugin.snapshot({ id: "s", history: 2 });
+
+    expect(snap.frames).toHaveLength(2);
+    expect(snap.framesOmitted).toBeUndefined();
+  });
+});
+
 describe("ReplPlugin input bounds", () => {
   it("rejects oversized or malformed spawn fields before calling the bridge", async () => {
     const bridge = new CapturingBridge();

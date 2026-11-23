@@ -413,6 +413,9 @@ impl Supervisor {
             let _ = handle.session.lock().unwrap().kill();
             bail!("session exited before registration: {}", req.id);
         }
+        // The recording is evidence for the caller and must outlive the
+        // session; only a launch that never registered keeps cleanup armed.
+        handle.session.lock().unwrap().keep_recording();
 
         Ok(SpawnResult {
             id: req.id,
@@ -433,9 +436,14 @@ impl Supervisor {
 
     pub fn send_key(&self, id: &str, key: &str) -> Result<()> {
         validate_byte_limit("key", key, MAX_KEY_BYTES)?;
-        let bytes = key_bytes(key)?;
         let h = self.handle(id)?;
         let mut s = h.session.lock().unwrap();
+        // A single printable character is a literal keystroke — the UI action a
+        // TUI shortcut needs — and is distinct from submitted prose.
+        if let Some(bytes) = literal_key_bytes(key) {
+            return s.write_bytes(&bytes);
+        }
+        let bytes = key_bytes(key)?;
         s.write_bytes(bytes)
     }
 
@@ -547,7 +555,7 @@ impl Supervisor {
             .collect()
     }
 
-    pub fn kill(&self, id: &str) -> Result<()> {
+    pub fn kill(&self, id: &str) -> Result<Option<String>> {
         validate_session_id(id)?;
         let handle = {
             let inner = self.inner.lock().unwrap();
@@ -559,7 +567,13 @@ impl Supervisor {
             handle.generation.terminating.store(true, Ordering::Release);
             handle
         };
-        let result = handle.session.lock().unwrap().kill();
+        // Read the recording path before teardown: the session is dropped right
+        // after, and its cleanup handle goes with it.
+        let (result, cast_file) = {
+            let mut session = handle.session.lock().unwrap();
+            let cast_file = session.cast_file_path();
+            (session.kill(), cast_file)
+        };
         let removed = {
             let mut inner = self.inner.lock().unwrap();
             if inner
@@ -573,7 +587,7 @@ impl Supervisor {
             }
         };
         drop(removed);
-        result
+        result.map(|_| cast_file)
     }
 
     /// Resize the PTY and vt100 grid for a live session.
@@ -588,7 +602,7 @@ impl Supervisor {
     }
 
     pub fn drop_session(&self, id: &str) -> Result<()> {
-        self.kill(id)
+        self.kill(id).map(|_| ())
     }
 
     pub fn shutdown(&self) {
@@ -680,6 +694,21 @@ pub fn key_bytes(key: &str) -> Result<&'static [u8]> {
     Ok(bytes)
 }
 
+/// UTF-8 bytes for one printable character, sent as a literal keystroke.
+///
+/// A TUI often binds a plain letter (`a` → Actions) that prose entry cannot
+/// express: `repl_send` appends a newline and submits a line. Returns `None`
+/// for named keys, multi-character strings, and control characters, so those
+/// still go through `key_bytes`.
+pub fn literal_key_bytes(key: &str) -> Option<Vec<u8>> {
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if chars.next().is_some() || first.is_control() {
+        return None;
+    }
+    Some(first.to_string().into_bytes())
+}
+
 fn tail_lines_of(full: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = full.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
@@ -720,6 +749,30 @@ mod tests {
 
     fn spawn_bash(sup: &Supervisor, id: &str) {
         sup.spawn(bash_request(id)).expect("spawn bash failed");
+    }
+
+    /// A recording requested at spawn is evidence and must survive `repl_kill`;
+    /// the kill response names it so the caller can read it afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn kill_keeps_recording_and_reports_cast_file() {
+        let temp = tempfile::tempdir().unwrap();
+        // `open_cast_file` compares against a canonicalized temp root; on
+        // macOS `/var` is a symlink to `/private/var`, so pass the real path.
+        let root = temp.path().canonicalize().unwrap();
+        let cast_path = root.join("evidence.cast");
+        let expected = cast_path.to_string_lossy().into_owned();
+        let sup = Supervisor::new();
+        let mut request = bash_request("recording");
+        request.cast_path = Some(cast_path.clone());
+
+        let spawned = sup.spawn(request).expect("spawn with recording failed");
+        assert_eq!(spawned.cast_file.as_deref(), Some(expected.as_str()));
+        sleep(Duration::from_millis(100));
+
+        let reported = sup.kill("recording").expect("kill failed");
+        assert_eq!(reported.as_deref(), Some(expected.as_str()));
+        assert!(cast_path.exists(), "repl_kill deleted the recording");
     }
 
     #[test]
@@ -983,6 +1036,8 @@ mod tests {
     fn send_key_known_and_unknown() {
         let sup = Supervisor::new();
         spawn_bash(&sup, "b5");
+        // Wait until bash owns the terminal before writing: killing a session
+        // that is still starting up wedges its exit on macOS.
         sleep(Duration::from_millis(100));
         sup.send_key("b5", "enter").unwrap();
         assert!(sup.send_key("b5", "rocket-launch").is_err());
@@ -1047,6 +1102,26 @@ mod tests {
             err.to_string().contains("unknown key: rocket-launch"),
             "unexpected error message: {err}",
         );
+    }
+
+    /// One printable character is a literal keystroke, not a named key.
+    #[test]
+    fn literal_key_bytes_accepts_single_printable_character() {
+        assert_eq!(literal_key_bytes("a").as_deref(), Some(b"a".as_slice()));
+        assert_eq!(literal_key_bytes("A").as_deref(), Some(b"A".as_slice()));
+        assert_eq!(literal_key_bytes("?").as_deref(), Some(b"?".as_slice()));
+        assert_eq!(literal_key_bytes("ж").as_deref(), Some("ж".as_bytes()));
+    }
+
+    #[test]
+    fn literal_key_bytes_rejects_names_controls_and_words() {
+        assert!(literal_key_bytes("enter").is_none());
+        assert!(literal_key_bytes("space").is_none());
+        assert!(literal_key_bytes("\n").is_none());
+        assert!(literal_key_bytes("\t").is_none());
+        assert!(literal_key_bytes("\u{1b}").is_none());
+        assert!(literal_key_bytes("").is_none());
+        assert!(literal_key_bytes("ab").is_none());
     }
 
     #[test]
