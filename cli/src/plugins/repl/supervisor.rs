@@ -1032,6 +1032,32 @@ mod tests {
         sup.kill("lb").ok();
     }
 
+    /// Regression: killing a session that produced PTY output used to deadlock
+    /// on macOS — the reader was cancelled before the child exited, so bash got
+    /// stuck in "trying to exit" and `Child::wait()` never returned.
+    #[cfg(unix)]
+    #[test]
+    fn kill_after_pty_input_does_not_deadlock() {
+        use std::sync::mpsc;
+
+        let sup = Arc::new(Supervisor::new());
+        spawn_bash(&sup, "kill_after_write");
+        sleep(Duration::from_millis(100));
+        sup.send_key("kill_after_write", "enter")
+            .expect("send_key failed");
+
+        let (done, finished) = mpsc::channel();
+        let worker = Arc::clone(&sup);
+        thread::spawn(move || {
+            let _ = worker.kill("kill_after_write");
+            let _ = done.send(());
+        });
+
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("repl_kill deadlocked after PTY input");
+    }
+
     #[test]
     fn send_key_known_and_unknown() {
         let sup = Supervisor::new();

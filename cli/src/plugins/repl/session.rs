@@ -927,9 +927,15 @@ fn open_cast_file(path: &PathBuf) -> Result<OpenedCastFile> {
             .context("resolve relative castPath")?
             .join(path)
     };
+    // Canonicalize the parent: `/var` is a symlink to `/private/var` on macOS,
+    // so a caller-supplied temp path would otherwise miss the canonical roots
+    // below. Resolution happens before the directory handles are pinned, and
+    // the pinned handles still govern the actual open.
     let parent = absolute
         .parent()
-        .context("castPath has no parent directory")?;
+        .context("castPath has no parent directory")?
+        .canonicalize()
+        .with_context(|| format!("canonicalize castPath parent: {}", path.display()))?;
     let file_name = absolute.file_name().context("castPath has no file name")?;
 
     for root in [&temp_base, &state_base] {
@@ -1300,9 +1306,15 @@ fn open_cast_file(path: &PathBuf) -> Result<OpenedCastFile> {
             .context("resolve relative castPath")?
             .join(path)
     };
+    // Canonicalize the parent: `/var` is a symlink to `/private/var` on macOS,
+    // so a caller-supplied temp path would otherwise miss the canonical roots
+    // below. Resolution happens before the directory handles are pinned, and
+    // the pinned handles still govern the actual open.
     let parent = absolute
         .parent()
-        .context("castPath has no parent directory")?;
+        .context("castPath has no parent directory")?
+        .canonicalize()
+        .with_context(|| format!("canonicalize castPath parent: {}", path.display()))?;
     let file_name = absolute.file_name().context("castPath has no file name")?;
 
     for root in [&temp_base, &state_base] {
@@ -2040,7 +2052,6 @@ impl PtySession {
             return;
         }
         self.terminated = true;
-        self.reader_cancelled.store(true, Ordering::Release);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.track_descendants();
         #[cfg(unix)]
@@ -2051,6 +2062,10 @@ impl PtySession {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // Keep the reader draining until the child is reaped. Cancelling it
+        // first wedges the child in exit on macOS (bash ends up in the kernel's
+        // "trying to exit" state), and `Child::wait()` then never returns.
+        self.reader_cancelled.store(true, Ordering::Release);
         #[cfg(unix)]
         self.signal_owned_group(libc::SIGKILL);
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2577,7 +2592,10 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&executable, permissions).unwrap();
 
-        let cwd = temp.path().to_str().unwrap();
+        // Canonicalize: macOS resolves `/var` to `/private/var`, and the child
+        // is exec'd with this path as its working directory.
+        let cwd = temp.path().canonicalize().unwrap();
+        let cwd = cwd.to_str().unwrap();
         let env = [("PATH".into(), "/usr/bin:/bin".into())];
         let opts = SpawnOptions {
             id: "relative_program".into(),
@@ -2590,10 +2608,14 @@ mod tests {
             cast_path: None,
         };
         let mut session = PtySession::spawn(opts).expect("spawn relative executable");
+        // Wait for the executable's output rather than an idle gap: spawn on
+        // a cold PTY can take longer than the idle window, which made this
+        // assertion see an empty screen.
+        let prompt = regex::Regex::new("relative-executable-ok").unwrap();
         let outcome = session
-            .wait_ready(&ExpectRules::new(None, 100, 2_000))
+            .wait_ready(&ExpectRules::new(Some(prompt), 100, 5_000))
             .unwrap();
-        assert_eq!(outcome, ExpectOutcome::Idle);
+        assert_eq!(outcome, ExpectOutcome::PromptMatched);
         let screen = session.snapshot_text();
         assert!(
             screen.contains("relative-executable-ok"),

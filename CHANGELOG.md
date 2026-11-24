@@ -37,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - REPL recordings now outlive the session: `repl_kill` keeps the asciicast and
   returns its path as `castFile`, while a launch that never registered still
   cleans its recording up.
+- `repl_kill` no longer deadlocks on macOS after a session produced PTY output:
+  the reader keeps draining until the child is reaped instead of stopping first
+  and wedging the child in exit.
+- A `record` path under a non-canonical temp directory (`/var` → `/private/var`
+  on macOS) is accepted by resolving the parent before the allowlist check.
 - MCP stdio transport now accepts legacy `Content-Length` framing used by OMP while preserving newline-delimited JSON clients.
 - REPL startup now preserves standard Linux executable paths, reports a missing
   native companion clearly, and cleans up failed supervisor launches before retry.
